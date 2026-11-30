@@ -498,26 +498,6 @@ class PontoWebDataEngine {
             createdAt: nowIso(),
           },
           {
-            id: 'usr_rayven_seller',
-            name: 'Rayven',
-            email: 'rayvenart3@gmail.com',
-            passwordHash: 'Vendas@2026',
-            role: 'seller',
-            active: true,
-            deleted: false,
-            createdAt: nowIso(),
-          },
-          {
-            id: 'usr_sdr_default',
-            name: 'Equipe SDR',
-            email: 'sdr@pontoweb.com',
-            passwordHash: 'Sdr@2026',
-            role: 'sdr',
-            active: true,
-            deleted: false,
-            createdAt: nowIso(),
-          },
-          {
             id: 'usr_jay_seller',
             name: 'Vendedor Jay',
             email: 'jtoxx7@gmail.com',
@@ -569,6 +549,11 @@ class PontoWebDataEngine {
       if (!db.sdrSubmissions) {
         db.sdrSubmissions = [];
         changed = true;
+      }
+      if (db.users) {
+        const before = db.users.length;
+        db.users = db.users.filter((u) => !['rayvenart3@gmail.com','sdr@pontoweb.com'].includes((u.email||'').toLowerCase()));
+        if (db.users.length !== before) changed = true;
       }
       if (!db.sdrDailyDirection) {
         db.sdrDailyDirection = null;
@@ -789,13 +774,14 @@ class PontoWebDataEngine {
 
   setSdrDailyDirection(actor, payload) {
     if (!actor || actor.role !== 'admin' || !actor.active) throw new Error('Apenas o Pablo pode definir o direcionamento do SDR.');
-    const { theme, niches, meetingGoalMin, meetingGoalMax, peopleGoal, script, warningMessage } = payload;
+    const { theme, niches, meetingGoalMin, meetingGoalMax, peopleGoal, script, warningMessage, targetSdrId } = payload;
     const min = Number(meetingGoalMin);
     const max = Number(meetingGoalMax);
     if (isNaN(min) || isNaN(max) || min < 1 || max > 3 || min > max) {
       throw new Error('Meta de reuniões: mínimo entre 1 e 3, máximo entre 1 e 3, e mínimo <= máximo.');
     }
     const db = this.getState();
+    const targetSdr = targetSdrId ? db.users.find((u) => u.id === targetSdrId && u.role === 'sdr' && u.active && !u.deleted) : null;
     db.sdrDailyDirection = {
       theme: (theme || '').trim(),
       niches: (niches || []).map((n) => String(n).trim()).filter(Boolean).slice(0, 3),
@@ -804,16 +790,20 @@ class PontoWebDataEngine {
       peopleGoal: Number(peopleGoal) || 0,
       script: (script || '').trim(),
       warningMessage: (warningMessage || '').trim(),
+      targetSdrId: targetSdr ? targetSdr.id : null,
+      targetSdrName: targetSdr ? targetSdr.name : null,
       setById: actor.id,
       setAt: nowIso(),
     };
-    // Notifica SDRs com mensagem de aviso (se houver)
-    if (warningMessage && warningMessage.trim()) {
-      db.users.filter((u) => u.role === 'sdr' && u.active && !u.deleted).forEach((sdr) => {
+    // Notifica o SDR selecionado (ou todos os SDRs se nenhum selecionado)
+    const recipients = targetSdr ? [targetSdr] : db.users.filter((u) => u.role === 'sdr' && u.active && !u.deleted);
+    recipients.forEach((sdr) => {
+      this.pushNotification(db, sdr.id, 'Direcionamento do dia', `Tema: ${theme}. Meta reuniões: ${min} a ${max}.`, { type: 'direction' });
+      if (warningMessage && warningMessage.trim()) {
         this.pushNotification(db, sdr.id, 'Aviso do Pablo', warningMessage.trim(), { type: 'warning' });
-      });
-    }
-    this.logAudit(db, actor.id, 'SDR_DIRECTION_SET', `Direcionamento do SDR definido: ${theme}`);
+      }
+    });
+    this.logAudit(db, actor.id, 'SDR_DIRECTION_SET', `Direcionamento do SDR definido: ${theme} -> ${targetSdr ? targetSdr.name : 'todos'}`);
     this.saveState(db);
     return db.sdrDailyDirection;
   }
@@ -1471,6 +1461,12 @@ class PontoWebDataEngine {
     db.notifications.forEach((n) => {
       if (n.recipientId === userId) n.read = true;
     });
+    this.saveState(db);
+  }
+
+  clearAllNotifications(userId) {
+    const db = this.getState();
+    db.notifications = db.notifications.filter((n) => n.recipientId !== userId);
     this.saveState(db);
   }
 
@@ -4868,14 +4864,14 @@ export default function App() {
     const base = [
       { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
       { id: 'clients', label: 'Clientes e contatos', icon: Users },
-      { id: 'sdr_direction', label: 'Direcionamento do SDR', icon: Target },
-      { id: 'review', label: 'Revisão', icon: CheckCircle2 },
       { id: 'meetings', label: 'Reuniões de vendas', icon: Calendar },
       { id: 'sales', label: 'Vendas', icon: DollarSign },
       { id: 'reports', label: 'Relatórios', icon: FileText },
       { id: 'correio', label: 'Correio', icon: Mail },
     ];
     if (user.role === 'admin') {
+      base.splice(2, 0, { id: 'sdr_direction', label: 'Direcionamento do SDR', icon: Target });
+      base.splice(3, 0, { id: 'review', label: 'Revisão', icon: CheckCircle2 });
       base.push({ id: 'notify_team', label: 'Notificar Equipe', icon: Send });
       base.push({ id: 'users', label: 'Usuários', icon: Shield });
     }
@@ -5066,13 +5062,28 @@ export default function App() {
                     >
                       <div className="flex items-center justify-between pb-2 border-b" style={{ borderColor: tokens.border }}>
                         <strong className="text-xs">Notificações</strong>
-                        <button
-                          type="button"
-                          onClick={() => setShowNotifications(false)}
-                          className="text-xs opacity-60 hover:opacity-100"
-                        >
-                          Fechar
-                        </button>
+                        <div className="flex items-center gap-2">
+                          {myNotifications.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                dataEngine.clearAllNotifications(user.id);
+                                soundEngine.playSfx('click');
+                                notify('Notificações apagadas.', 'success');
+                              }}
+                              className="text-xs opacity-60 hover:opacity-100"
+                            >
+                              Limpar tudo
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setShowNotifications(false)}
+                            className="text-xs opacity-60 hover:opacity-100"
+                          >
+                            Fechar
+                          </button>
+                        </div>
                       </div>
                       {myNotifications.length === 0 ? (
                         <p className="text-xs opacity-60 py-4 text-center">Nenhuma notificação.</p>
@@ -5155,7 +5166,17 @@ export default function App() {
               {activePage === 'sdr_direction' && user.role === 'admin' && (
                 <Card className="p-6 space-y-4">
                   <h2 className="text-base font-semibold">Direcionamento do SDR (diário)</h2>
-                  <form onSubmit={(e) => { e.preventDefault(); const fd = new FormData(e.currentTarget); try { dataEngine.setSdrDailyDirection(user, { theme: fd.get('theme'), niches: [fd.get('n1'), fd.get('n2'), fd.get('n3')], meetingGoalMin: fd.get('min'), meetingGoalMax: fd.get('max'), peopleGoal: fd.get('people'), script: fd.get('script'), warningMessage: fd.get('warning') }); soundEngine.playSfx('success'); notify('Direcionamento enviado ao SDR.', 'success'); } catch (err) { soundEngine.playSfx('error'); notify(err.message, 'error'); } }} className="space-y-3">
+                  <form onSubmit={(e) => { e.preventDefault(); const fd = new FormData(e.currentTarget); try { dataEngine.setSdrDailyDirection(user, { theme: fd.get('theme'), niches: [fd.get('n1'), fd.get('n2'), fd.get('n3')], meetingGoalMin: fd.get('min'), meetingGoalMax: fd.get('max'), peopleGoal: fd.get('people'), script: fd.get('script'), warningMessage: fd.get('warning'), targetSdrId: fd.get('targetSdr') }); soundEngine.playSfx('success'); notify('Direcionamento enviado ao SDR.', 'success'); } catch (err) { soundEngine.playSfx('error'); notify(err.message, 'error'); } }} className="space-y-3">
+                    <div>
+                      <label className="text-xs font-medium opacity-80 block mb-1">Enviar para</label>
+                      <select name="targetSdr" className="w-full rounded-xl border px-3 py-2 text-sm" style={{ backgroundColor: tokens.surfaceElevated, borderColor: tokens.border, color: tokens.text }}>
+                        <option value="">Todos os SDRs</option>
+                        {db.users.filter((u) => u.role === 'sdr' && u.active && !u.deleted).map((u) => (
+                          <option key={u.id} value={u.id}>{u.name}</option>
+                        ))}
+                      </select>
+                    </div>
+
                     <InputField label="Tema do dia" name="theme" required placeholder="Ex: Saúde" />
                     <div className="grid grid-cols-3 gap-2">
                       <InputField label="Nicho 1" name="n1" required placeholder="odontologia" />
